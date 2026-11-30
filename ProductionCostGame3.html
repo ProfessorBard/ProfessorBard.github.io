@@ -224,6 +224,31 @@
         </div>
       </div>
 
+      <section class="bg-slate-800/80 border border-slate-700/80 rounded-2xl p-5" aria-labelledby="leaderboard-title">
+        <h3 id="leaderboard-title" class="font-bold text-white text-lg">Teacher Leaderboard</h3>
+        <p class="text-sm text-slate-400 mt-1 mb-4">Connected sellers ranked by cash balance and buyers ranked by widgets owned. Ties share a rank.</p>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <h4 class="font-bold text-emerald-400 mb-2">Sellers: Most Money</h4>
+            <div class="overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-700">
+              <table class="w-full text-sm text-left">
+                <thead class="bg-slate-900 text-slate-300"><tr><th scope="col" class="p-3">Rank</th><th scope="col" class="p-3">Seller</th><th scope="col" class="p-3">Cash balance</th></tr></thead>
+                <tbody id="leaderboard-sellers" class="divide-y divide-slate-700"><tr><td colspan="3" class="p-3 text-slate-400">No seller balances available yet.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <h4 class="font-bold text-indigo-300 mb-2">Buyers: Most Widgets</h4>
+            <div class="overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-700">
+              <table class="w-full text-sm text-left">
+                <thead class="bg-slate-900 text-slate-300"><tr><th scope="col" class="p-3">Rank</th><th scope="col" class="p-3">Buyer</th><th scope="col" class="p-3">Widgets owned</th></tr></thead>
+                <tbody id="leaderboard-buyers" class="divide-y divide-slate-700"><tr><td colspan="3" class="p-3 text-slate-400">No buyers connected yet.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Main Live Analytics Grid -->
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <!-- Live Market Price Chart -->
@@ -539,7 +564,7 @@
       },
 
       // Global Directory State (Aggregated by Host or Shared)
-      sellersMap: {}, // sellerId -> { id, name, price, inventory }
+      sellersMap: {}, // sellerId -> { id, name, price, inventory, isListed, balance (teacher only) }
       buyersMap: {},  // buyerId -> { id, name, inventory, balance }
       tradesHistory: []
     };
@@ -696,7 +721,10 @@
           conn.send({ type: 'POLICY_UPDATE', policies: state.policies, senderCode: state.roomCode });
           conn.send({
             type: 'MARKET_SNAPSHOT',
-            sellers: state.sellersMap,
+            sellers: Object.fromEntries(Object.entries(state.sellersMap).map(([id, seller]) => {
+              const { balance, ...listing } = seller;
+              return [id, listing];
+            })),
             buyers: state.buyersMap,
             trades: state.tradesHistory,
             senderCode: state.roomCode
@@ -707,7 +735,14 @@
           if (!data || data.senderCode !== state.roomCode) return;
           if (data.type === 'JOIN') data.peerId = conn.peer;
           handleIncomingData(data);
-          if (data.type !== 'JOIN') relayToStudents(data, conn.peer);
+          if (data.type !== 'JOIN') {
+            if (data.type === 'SELLER_UPDATE') {
+              const { balance, ...listing } = data;
+              relayToStudents(listing, conn.peer);
+            } else {
+              relayToStudents(data, conn.peer);
+            }
+          }
         });
 
         conn.on('close', () => removeStudent(conn.peer));
@@ -836,7 +871,7 @@
           if (state.peer && state.role === 'seller') {
             state.sellersMap[state.peer.id] = {
               id: state.peer.id, name: state.username, price: state.seller.askPrice,
-              inventory: state.seller.inventory, isListed: state.seller.isListed
+              inventory: state.seller.inventory, isListed: state.seller.isListed, balance: state.seller.balance
             };
           } else if (state.peer && state.role === 'buyer') {
             state.buyersMap[state.peer.id] = {
@@ -898,7 +933,8 @@
             name: data.username,
             price: data.price,
             inventory: data.inventory,
-            isListed: data.isListed
+            isListed: data.isListed,
+            balance: data.balance
           };
           updateTeacherRoster();
           if (state.role === 'buyer') renderBuyerMarketplace();
@@ -1054,6 +1090,7 @@
         state.seller.balance -= upgradeCost;
         state.seller.autoFactories += 1;
         updateSellerUI();
+        notifySellerState();
 
         if (state.seller.autoFactories === 1) {
           startAutoProductionLoop();
@@ -1124,7 +1161,7 @@
       const sellerId = state.peer ? state.peer.id : 'local_seller';
       state.sellersMap[sellerId] = {
         id: sellerId, name: state.username, price: state.seller.askPrice,
-        inventory: state.seller.inventory, isListed: state.seller.isListed
+        inventory: state.seller.inventory, isListed: state.seller.isListed, balance: state.seller.balance
       };
       renderSharedMarket();
       broadcastState({
@@ -1133,7 +1170,8 @@
         username: state.username,
         price: state.seller.askPrice,
         inventory: state.seller.inventory,
-        isListed: state.seller.isListed
+        isListed: state.seller.isListed,
+        balance: state.seller.balance
       });
     }
 
@@ -1309,7 +1347,8 @@
           name: data.username,
           price: 0,
           inventory: 0,
-          isListed: false
+          isListed: false,
+          balance: null
         };
       } else if (data.role === 'buyer') {
         state.buyersMap[data.peerId || data.username] = {
@@ -1327,6 +1366,7 @@
 
       const sellers = Object.values(state.sellersMap);
       const buyers = Object.values(state.buyersMap);
+      renderTeacherLeaderboard(sellers, buyers);
 
       document.getElementById('count-sellers').textContent = sellers.length;
       document.getElementById('count-buyers').textContent = buyers.length;
@@ -1411,13 +1451,35 @@
       });
     }
 
-    function fillMarketTable(id, rows, emptyMessage) {
+    function renderTeacherLeaderboard(sellers, buyers) {
+      function rankedRows(participants, scoreFor, formatScore) {
+        const ranked = participants
+          .map(participant => ({ name: participant.name, score: scoreFor(participant) }))
+          .filter(participant => Number.isFinite(participant.score))
+          .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+        let rank = 0;
+        return ranked.map((participant, index) => {
+          if (index === 0 || participant.score !== ranked[index - 1].score) rank = index + 1;
+          return [`#${rank}`, participant.name, formatScore(participant.score)];
+        });
+      }
+
+      fillMarketTable('leaderboard-sellers', rankedRows(
+        sellers, seller => Number.isFinite(seller.balance) ? Math.round(seller.balance * 100) : NaN,
+        cents => `$${(cents / 100).toFixed(2)}`
+      ), 'No seller balances available yet.', 3);
+      fillMarketTable('leaderboard-buyers', rankedRows(
+        buyers, buyer => buyer.inventory, widgets => String(widgets)
+      ), 'No buyers connected yet.', 3);
+    }
+
+    function fillMarketTable(id, rows, emptyMessage, columns = 4) {
       const body = document.getElementById(id);
       body.replaceChildren();
       if (rows.length === 0) {
         const row = body.insertRow();
         const cell = row.insertCell();
-        cell.colSpan = 4;
+        cell.colSpan = columns;
         cell.className = 'p-3 text-slate-400';
         cell.textContent = emptyMessage;
         return;
